@@ -1,0 +1,9 @@
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+*.tfvars.json
+.generated/
+crash.log
+# Commit .terraform.lock.hcl when generated; it pins provider checksums.

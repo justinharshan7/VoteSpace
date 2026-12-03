@@ -1,0 +1,162 @@
+---
+- name: Prepare the AWS server and deploy VoteSpace
+  hosts: votespace
+  become: true
+  gather_facts: false
+  vars:
+    app_dir: /opt/votespace
+    frontend_image: "{{ lookup('env', 'FRONTEND_IMAGE') }}"
+    backend_image: "{{ lookup('env', 'BACKEND_IMAGE') }}"
+
+  pre_tasks:
+    - name: Wait for the new Ubuntu server to accept SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 600
+        sleep: 10
+
+    - name: Gather Ubuntu facts
+      ansible.builtin.setup:
+
+    - name: Confirm supported OS and deployment image settings
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == 'Ubuntu'
+          - ansible_facts.distribution_version == '24.04'
+          - ansible_facts.architecture == 'x86_64'
+          - frontend_image | length > 0
+          - backend_image | length > 0
+
+  tasks:
+    - name: Install repository prerequisites
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - openssl
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        lock_timeout: 600
+
+    - name: Create Docker keyring directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: '0755'
+
+    - name: Download Docker repository signing key
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: '0644'
+
+    - name: Configure Docker repository for Ubuntu 24.04 x86
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/docker.sources
+        mode: '0644'
+        content: |
+          Types: deb
+          URIs: https://download.docker.com/linux/ubuntu
+          Suites: noble
+          Components: stable
+          Architectures: amd64
+          Signed-By: /etc/apt/keyrings/docker.asc
+      register: docker_repository
+
+    - name: Install Docker Engine and Compose
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+        update_cache: true
+        cache_valid_time: "{{ 0 if docker_repository.changed else 3600 }}"
+        lock_timeout: 600
+
+    - name: Start Docker and enable it on boot
+      ansible.builtin.systemd_service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Create the app directory
+      ansible.builtin.file:
+        path: "{{ app_dir }}"
+        state: directory
+        mode: '0750'
+
+    - name: Check whether the app secret already exists
+      ansible.builtin.stat:
+        path: "{{ app_dir }}/.env"
+      register: app_secret_file
+
+    - name: Generate a JWT secret only for the first deployment
+      ansible.builtin.command: openssl rand -hex 32
+      register: app_jwt_secret
+      when: not app_secret_file.stat.exists
+      changed_when: true
+      no_log: true
+
+    - name: Store the JWT secret privately and preserve it on future runs
+      ansible.builtin.copy:
+        dest: "{{ app_dir }}/.env"
+        content: "JWT_SECRET={{ app_jwt_secret.stdout }}\n"
+        mode: '0600'
+      when: not app_secret_file.stat.exists
+      no_log: true
+
+    - name: Write the deployment Compose file
+      ansible.builtin.template:
+        src: templates/compose.yaml.j2
+        dest: "{{ app_dir }}/compose.yaml"
+        mode: '0640'
+
+    - name: Validate Compose without printing secrets
+      ansible.builtin.command:
+        argv: [docker, compose, -p, votespace, config, --quiet]
+        chdir: "{{ app_dir }}"
+      changed_when: false
+
+    - name: Pull the images from Docker Hub
+      ansible.builtin.command:
+        argv: [docker, compose, -p, votespace, pull]
+        chdir: "{{ app_dir }}"
+      changed_when: true
+
+    - name: Start or update VoteSpace without deleting the data volume
+      ansible.builtin.command:
+        argv: [docker, compose, -p, votespace, up, -d, --remove-orphans]
+        chdir: "{{ app_dir }}"
+      changed_when: true
+
+    - name: Wait for the frontend to return HTTP 200
+      ansible.builtin.uri:
+        url: http://127.0.0.1:3000/
+        status_code: 200
+      register: frontend_check
+      until: frontend_check.status | default(0) == 200
+      retries: 60
+      delay: 5
+
+    - name: Wait for the Express backend to respond
+      ansible.builtin.uri:
+        url: http://127.0.0.1:5000/
+        status_code: [200, 404]
+      register: backend_check
+      until: backend_check.status | default(0) in [200, 404]
+      retries: 30
+      delay: 5
+
+    - name: Show container status
+      ansible.builtin.command:
+        argv: [docker, compose, -p, votespace, ps]
+        chdir: "{{ app_dir }}"
+      changed_when: false
+      register: container_status
+
+    - name: Print container status
+      ansible.builtin.debug:
+        var: container_status.stdout_lines

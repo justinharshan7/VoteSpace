@@ -1,0 +1,71 @@
+pipeline {
+    agent { label 'rootless-docker' }
+
+    options {
+        skipDefaultCheckout(true)
+        disableConcurrentBuilds()
+    }
+
+    parameters {
+        choice(name: 'ACTION', choices: ['PLAN', 'DEPLOY'],
+               description: 'PLAN checks the proposed resources. DEPLOY plans, creates the VM, then runs Ansible.')
+        string(name: 'AWS_ACCOUNT_ID', defaultValue: '',
+               description: '12-digit account ID from your successful AWS connection test.')
+        string(name: 'TF_STATE_BUCKET', defaultValue: 'votespace-tfstate-justinharshan7',
+               description: 'Exact name of the private Sydney bucket you created.')
+        string(name: 'SSH_ALLOWED_CIDR', defaultValue: '',
+               description: 'Leave empty to detect the Jenkins public IP. Or supply its IPv4/32 explicitly.')
+        string(name: 'FRONTEND_IMAGE', defaultValue: 'justinharshan7/votespace-frontend:latest',
+               description: 'Public Docker Hub frontend image; tag or sha256 digest accepted.')
+        string(name: 'BACKEND_IMAGE', defaultValue: 'justinharshan7/votespace-backend:latest',
+               description: 'Public Docker Hub backend image; tag or sha256 digest accepted.')
+    }
+
+    environment {
+        AWS_DEFAULT_REGION = 'ap-southeast-2'
+        AWS_REGION = 'ap-southeast-2'
+        TF_IN_AUTOMATION = 'true'
+        TF_INPUT = 'false'
+    }
+
+    stages {
+        stage('Checkout deployment files') {
+            steps {
+                checkout scm
+            }
+        }
+
+        stage('Terraform plan') {
+            steps {
+                withCredentials([
+                    usernamePassword(credentialsId: 'aws-credentials',
+                        usernameVariable: 'AWS_ACCESS_KEY_ID', passwordVariable: 'AWS_SECRET_ACCESS_KEY'),
+                    sshUserPrivateKey(credentialsId: 'aws-ssh-key',
+                        keyFileVariable: 'SSH_KEY', usernameVariable: 'SSH_USER')
+                ]) {
+                    sh 'bash scripts/deploy.sh plan'
+                }
+            }
+        }
+
+        stage('Terraform create or update') {
+            when { expression { params.ACTION == 'DEPLOY' } }
+            steps {
+                withCredentials([usernamePassword(credentialsId: 'aws-credentials',
+                    usernameVariable: 'AWS_ACCESS_KEY_ID', passwordVariable: 'AWS_SECRET_ACCESS_KEY')]) {
+                    sh 'bash scripts/deploy.sh apply'
+                }
+            }
+        }
+
+        stage('Ansible configure and deploy') {
+            when { expression { params.ACTION == 'DEPLOY' } }
+            steps {
+                withCredentials([sshUserPrivateKey(credentialsId: 'aws-ssh-key',
+                    keyFileVariable: 'SSH_KEY', usernameVariable: 'SSH_USER')]) {
+                    sh 'bash scripts/deploy.sh ansible'
+                }
+            }
+        }
+    }
+}
