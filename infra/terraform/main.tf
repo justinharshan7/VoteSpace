@@ -111,7 +111,7 @@ resource "aws_key_pair" "ansible" {
 
 resource "aws_instance" "votespace" {
   ami                         = data.aws_ami.ubuntu.id
-  instance_type               = "t3.medium"
+  instance_type               = "t3.small"
   subnet_id                   = aws_subnet.public.id
   vpc_security_group_ids      = [aws_security_group.votespace.id]
   associate_public_ip_address = true
